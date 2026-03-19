@@ -6,6 +6,7 @@ Minimal Node.js gateway that keeps the OpenAI API key on the server side and exp
 
 - `GET /health` health check
 - `POST /chat` chat endpoint for standard and streaming requests
+- `OPTIONS /chat` CORS preflight handler
 - server-side provider and model validation
 - server-side input and output limits
 - OpenAI Responses API integration
@@ -14,6 +15,10 @@ Minimal Node.js gateway that keeps the OpenAI API key on the server side and exp
 - tiny static web UI for local testing
 
 ## Local run
+
+Requirements:
+
+- Node.js `>=20`
 
 1. Set the required environment variable:
 
@@ -28,6 +33,7 @@ Minimal Node.js gateway that keeps the OpenAI API key on the server side and exp
    export HOST="0.0.0.0"
    export DEFAULT_MODEL="gpt-4.1-mini"
    export ALLOWED_MODELS="gpt-4.1-mini,gpt-4.1"
+   export ALLOWED_ORIGINS="https://your-app.example"
    export MAX_INPUT_CHARS="8000"
    export MAX_OUTPUT_TOKENS="600"
    export OPENAI_API_BASE_URL="https://api.openai.com/v1"
@@ -37,6 +43,18 @@ Minimal Node.js gateway that keeps the OpenAI API key on the server side and exp
 
    ```bash
    npm start
+   ```
+
+   Development mode with auto-reload:
+
+   ```bash
+   npm run dev
+   ```
+
+   Syntax check only:
+
+   ```bash
+   npm run check
    ```
 
 4. Open `http://localhost:8080`.
@@ -94,6 +112,8 @@ Successful non-streaming response:
 }
 ```
 
+The `response` field is populated from OpenAI `output_text` when present. If that field is absent, the gateway falls back to concatenating text items from the Responses API `output` array.
+
 Streaming response:
 
 - status `200`
@@ -107,6 +127,15 @@ Validation and error behavior:
 - `413` when the raw request body is too large
 - upstream OpenAI errors are passed through with the upstream status when possible
 - all error payloads include `request_id`
+
+CORS behavior:
+
+- `OPTIONS /chat` returns `204`
+- `POST /chat` and streaming responses include `Access-Control-Allow-Origin`, `Access-Control-Allow-Methods`, and `Access-Control-Allow-Headers`
+- `GET /health` and static asset responses also include CORS headers when the request has an `Origin`
+- `ALLOWED_ORIGINS` defaults to `*`
+- set `ALLOWED_ORIGINS` to a comma-separated allowlist in production for stricter browser access control
+- when the request `Origin` is not allowed, the preflight request returns `403 Origin not allowed`
 
 Example error:
 
@@ -159,6 +188,7 @@ See [`docs/client-integration.md`](docs/client-integration.md) for copy-ready ex
      --source . \
      --region us-central1 \
      --service-account "llm-gateway-sa@${PROJECT_ID}.iam.gserviceaccount.com" \
+     --set-env-vars "ALLOWED_ORIGINS=https://your-app.example" \
      --set-secrets "OPENAI_API_KEY=OPENAI_API_KEY:latest" \
      --allow-unauthenticated
    ```
@@ -169,4 +199,4 @@ See [`docs/client-integration.md`](docs/client-integration.md) for copy-ready ex
 - Internally it calls `POST /v1/responses` on the configured OpenAI base URL.
 - `MAX_OUTPUT_TOKENS` is enforced server-side and not client-controlled.
 - The provider switch is already present in the request contract so other providers can be added behind `/chat` later.
-- For production, add caller authentication, rate limiting, structured logging, and stricter CORS policy as needed.
+- For production, add caller authentication, rate limiting, and structured logging.

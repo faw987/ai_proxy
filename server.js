@@ -21,6 +21,12 @@ const ALLOWED_MODELS = new Set(
 const MAX_INPUT_CHARS = Number(process.env.MAX_INPUT_CHARS || 8000);
 const MAX_OUTPUT_TOKENS = Number(process.env.MAX_OUTPUT_TOKENS || 600);
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const ALLOWED_ORIGINS = new Set(
+  (process.env.ALLOWED_ORIGINS || '*')
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean)
+);
 
 const STATIC_FILES = new Map([
   ['/', { file: 'index.html', type: 'text/html; charset=utf-8' }],
@@ -28,9 +34,37 @@ const STATIC_FILES = new Map([
   ['/styles.css', { file: 'styles.css', type: 'text/css; charset=utf-8' }]
 ]);
 
-function sendJson(response, statusCode, payload) {
+function buildCorsHeaders(request) {
+  const origin = request.headers.origin;
+
+  if (!origin) {
+    return {};
+  }
+
+  if (ALLOWED_ORIGINS.has('*')) {
+    return {
+      'access-control-allow-origin': '*',
+      'access-control-allow-methods': 'POST, OPTIONS',
+      'access-control-allow-headers': 'content-type'
+    };
+  }
+
+  if (!ALLOWED_ORIGINS.has(origin)) {
+    return {};
+  }
+
+  return {
+    'access-control-allow-origin': origin,
+    'access-control-allow-methods': 'POST, OPTIONS',
+    'access-control-allow-headers': 'content-type',
+    vary: 'Origin'
+  };
+}
+
+function sendJson(request, response, statusCode, payload) {
   const body = JSON.stringify(payload);
   response.writeHead(statusCode, {
+    ...buildCorsHeaders(request),
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(body),
     'cache-control': 'no-store'
@@ -38,8 +72,9 @@ function sendJson(response, statusCode, payload) {
   response.end(body);
 }
 
-function sendText(response, statusCode, body) {
+function sendText(request, response, statusCode, body) {
   response.writeHead(statusCode, {
+    ...buildCorsHeaders(request),
     'content-type': 'text/plain; charset=utf-8',
     'content-length': Buffer.byteLength(body),
     'cache-control': 'no-store'
@@ -47,21 +82,37 @@ function sendText(response, statusCode, body) {
   response.end(body);
 }
 
-function sendStatic(response, pathname) {
+function sendStatic(request, response, pathname) {
   const match = STATIC_FILES.get(pathname);
   if (!match) {
-    sendText(response, 404, 'Not found');
+    sendText(request, response, 404, 'Not found');
     return;
   }
 
   const filePath = path.join(PUBLIC_DIR, match.file);
   const body = fs.readFileSync(filePath);
   response.writeHead(200, {
+    ...buildCorsHeaders(request),
     'content-type': match.type,
     'content-length': body.length,
     'cache-control': 'no-store'
   });
   response.end(body);
+}
+
+function handleChatPreflight(request, response) {
+  const corsHeaders = buildCorsHeaders(request);
+
+  if (request.headers.origin && !corsHeaders['access-control-allow-origin']) {
+    sendText(request, response, 403, 'Origin not allowed');
+    return;
+  }
+
+  response.writeHead(204, {
+    ...corsHeaders,
+    'content-length': 0
+  });
+  response.end();
 }
 
 function parseJson(request) {
@@ -107,6 +158,40 @@ function buildUserIdentifier(rawId) {
   }
 
   return crypto.createHash('sha256').update(rawId.trim()).digest('hex');
+}
+
+function extractResponseText(upstreamJson) {
+  if (!upstreamJson || typeof upstreamJson !== 'object') {
+    return '';
+  }
+
+  if (typeof upstreamJson.output_text === 'string' && upstreamJson.output_text) {
+    return upstreamJson.output_text;
+  }
+
+  if (!Array.isArray(upstreamJson.output)) {
+    return '';
+  }
+
+  let text = '';
+
+  for (const item of upstreamJson.output) {
+    if (!item || typeof item !== 'object' || !Array.isArray(item.content)) {
+      continue;
+    }
+
+    for (const contentItem of item.content) {
+      if (!contentItem || typeof contentItem !== 'object') {
+        continue;
+      }
+
+      if (typeof contentItem.text === 'string') {
+        text += contentItem.text;
+      }
+    }
+  }
+
+  return text;
 }
 
 function validateChatPayload(payload) {
@@ -202,7 +287,7 @@ async function callProviderChat(requestPayload, requestId) {
   }
 }
 
-async function handleNonStreamingChat(response, requestPayload, requestId) {
+async function handleNonStreamingChat(request, response, requestPayload, requestId) {
   const upstreamResponse = await callProviderChat({ ...requestPayload, stream: false }, requestId);
   const upstreamJson = await upstreamResponse.json().catch(() => null);
 
@@ -211,15 +296,15 @@ async function handleNonStreamingChat(response, requestPayload, requestId) {
       upstreamJson && typeof upstreamJson.error?.message === 'string'
         ? upstreamJson.error.message
         : 'OpenAI request failed';
-    sendJson(response, upstreamResponse.status, {
+    sendJson(request, response, upstreamResponse.status, {
       error: message,
       request_id: requestId
     });
     return;
   }
 
-  sendJson(response, 200, {
-    response: upstreamJson.output_text || '',
+  sendJson(request, response, 200, {
+    response: extractResponseText(upstreamJson),
     request_id: requestId,
     provider: requestPayload.provider,
     model: upstreamJson.model || requestPayload.model,
@@ -229,7 +314,7 @@ async function handleNonStreamingChat(response, requestPayload, requestId) {
   });
 }
 
-async function handleStreamingChat(response, requestPayload, requestId) {
+async function handleStreamingChat(request, response, requestPayload, requestId) {
   const upstreamResponse = await callProviderChat({ ...requestPayload, stream: true }, requestId);
 
   if (!upstreamResponse.ok || !upstreamResponse.body) {
@@ -238,7 +323,7 @@ async function handleStreamingChat(response, requestPayload, requestId) {
       upstreamJson && typeof upstreamJson.error?.message === 'string'
         ? upstreamJson.error.message
         : 'OpenAI streaming request failed';
-    sendJson(response, upstreamResponse.status || 502, {
+    sendJson(request, response, upstreamResponse.status || 502, {
       error: message,
       request_id: requestId
     });
@@ -246,6 +331,7 @@ async function handleStreamingChat(response, requestPayload, requestId) {
   }
 
   response.writeHead(200, {
+    ...buildCorsHeaders(request),
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-store',
     connection: 'keep-alive',
@@ -277,7 +363,7 @@ async function handleChat(request, response) {
     const validation = validateChatPayload(payload);
 
     if (validation.error) {
-      sendJson(response, 400, {
+      sendJson(request, response, 400, {
         error: validation.error,
         request_id: requestId
       });
@@ -285,18 +371,18 @@ async function handleChat(request, response) {
     }
 
     if (validation.value.stream) {
-      await handleStreamingChat(response, validation.value, requestId);
+      await handleStreamingChat(request, response, validation.value, requestId);
       return;
     }
 
-    await handleNonStreamingChat(response, validation.value, requestId);
+    await handleNonStreamingChat(request, response, validation.value, requestId);
   } catch (error) {
     const statusCode = error.statusCode || (error.message === 'Request body too large' ? 413 : 500);
     console.error('chat_error', {
       request_id: requestId,
       message: error.message
     });
-    sendJson(response, statusCode, {
+    sendJson(request, response, statusCode, {
       error: error.message || 'Unexpected server error',
       request_id: requestId
     });
@@ -307,10 +393,15 @@ const server = http.createServer(async (request, response) => {
   const url = new URL(request.url, `http://${request.headers.host || 'localhost'}`);
 
   if (request.method === 'GET' && url.pathname === '/health') {
-    sendJson(response, 200, {
+    sendJson(request, response, 200, {
       ok: true,
       service: 'llm-gateway'
     });
+    return;
+  }
+
+  if (request.method === 'OPTIONS' && url.pathname === '/chat') {
+    handleChatPreflight(request, response);
     return;
   }
 
@@ -320,11 +411,11 @@ const server = http.createServer(async (request, response) => {
   }
 
   if (request.method === 'GET') {
-    sendStatic(response, url.pathname);
+    sendStatic(request, response, url.pathname);
     return;
   }
 
-  sendText(response, 404, 'Not found');
+  sendText(request, response, 404, 'Not found');
 });
 
 server.listen(PORT, HOST, () => {

@@ -11,6 +11,8 @@ The client must call this service's `POST /chat` endpoint. It must not call Open
 - Local: `http://localhost:8080/chat`
 - Deployed: `<your-gateway-base-url>/chat`
 
+For browser clients, the gateway also handles `OPTIONS /chat` CORS preflight requests.
+
 ## Request contract
 
 Send JSON with this shape:
@@ -53,6 +55,8 @@ Success response:
 }
 ```
 
+The gateway fills `response` from OpenAI `output_text` when available. If `output_text` is missing, it falls back to concatenated text content from the Responses API `output` array, so clients should read only the gateway's normalized `response` field.
+
 Client requirements:
 
 - Render `response` to the user.
@@ -77,6 +81,24 @@ Response headers to expect:
 - `x-request-id: <uuid>`
 - `x-provider: openai`
 - `x-model: <model>`
+
+## Browser and CORS requirements
+
+If the client runs in a browser:
+
+- send requests to the gateway origin, not OpenAI
+- expect the browser to send `OPTIONS /chat` before `POST /chat` when needed
+- configure the server's `ALLOWED_ORIGINS` env var to include the browser origin in production
+- use a comma-separated allowlist such as `https://app.example.com,https://admin.example.com` when more than one origin needs access
+- expect preflight to fail with `403 Origin not allowed` if the browser origin is not on the allowlist
+
+Headers exposed by the gateway for browser requests:
+
+- `Access-Control-Allow-Origin`
+- `Access-Control-Allow-Methods: POST, OPTIONS`
+- `Access-Control-Allow-Headers: content-type`
+
+The same CORS logic is applied to streaming responses. `GET /health` and static files also include CORS headers when the request includes an allowed `Origin`.
 
 ## Minimal curl examples
 
@@ -140,6 +162,14 @@ async function sendChat({
 
   return data;
 }
+```
+
+Minimal browser preflight example:
+
+```bash
+curl -i -X OPTIONS http://localhost:8080/chat \
+  -H "Origin: https://app.example.com" \
+  -H "Access-Control-Request-Method: POST"
 ```
 
 Streaming example:
