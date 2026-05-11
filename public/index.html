@@ -3,14 +3,14 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>LLM Gateway Starter</title>
+    <title>LLM Gateway</title>
     <link rel="stylesheet" href="/styles.css">
   </head>
   <body>
     <main class="shell">
       <section class="panel">
-        <p class="eyebrow">Cloud Run + Secret Manager + OpenAI</p>
-        <h1>LLM Gateway Starter</h1>
+        <p class="eyebrow">Gateway for OpenAI, Anthropic, and Gemini</p>
+        <h1>LLM Gateway</h1>
         <p class="lede">
           A minimal web client that calls your own backend instead of exposing an API key in the browser.
         </p>
@@ -19,12 +19,12 @@
           <div class="row row-three">
             <label class="field">
               <span>Provider</span>
-              <input id="provider" name="provider" type="text" value="openai" placeholder="openai">
+              <input id="provider" name="provider" type="text" value="openai" placeholder="openai | anthropic | gemini">
             </label>
 
             <label class="field">
               <span>Model</span>
-              <input id="model" name="model" type="text" placeholder="gpt-4.1-mini">
+              <input id="model" name="model" type="text" placeholder="gpt-5.4-mini">
             </label>
 
             <label class="field">
@@ -34,9 +34,154 @@
           </div>
 
           <label class="field">
-            <span>Message</span>
-            <textarea id="message" name="message" rows="8" maxlength="8000" placeholder="Summarize this document..."></textarea>
+            <span>Prompt</span>
+            <textarea
+              id="message"
+              name="message"
+              rows="8"
+              maxlength="8000"
+              placeholder="Describe this image, or ask for a new one..."
+            ></textarea>
           </label>
+
+          <section class="module">
+            <div class="module-head">
+              <div>
+                <h2>Image Inputs</h2>
+                <p class="helper">
+                  OpenAI only. Uploaded images are converted to data URLs in the browser and sent through the gateway.
+                </p>
+              </div>
+
+              <button id="clear_images" class="button-secondary" type="button">Clear Images</button>
+            </div>
+
+            <div class="row row-two">
+              <label class="field">
+                <span>Input Images</span>
+                <input
+                  id="input_images"
+                  name="input_images"
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  multiple
+                >
+              </label>
+
+              <label class="field">
+                <span>Image Detail</span>
+                <select id="image_detail" name="image_detail">
+                  <option value="auto">auto</option>
+                  <option value="low">low</option>
+                  <option value="high">high</option>
+                  <option value="original">original</option>
+                </select>
+              </label>
+            </div>
+
+            <div id="selected_images" class="image-grid"></div>
+          </section>
+
+          <section class="module">
+            <div class="module-head">
+              <div>
+                <h2>Image Output</h2>
+                <p class="helper">
+                  Enable the OpenAI image generation tool for text-to-image or image-to-image requests.
+                </p>
+              </div>
+
+              <label class="checkbox">
+                <input id="generate_images" name="generate_images" type="checkbox">
+                <span>Generate image response</span>
+              </label>
+            </div>
+
+            <div class="row row-three">
+              <label class="field">
+                <span>Action</span>
+                <select id="image_action" name="image_action">
+                  <option value="auto">auto</option>
+                  <option value="generate">generate</option>
+                  <option value="edit">edit</option>
+                </select>
+              </label>
+
+              <label class="field">
+                <span>Size</span>
+                <select id="image_size" name="image_size">
+                  <option value="auto">auto</option>
+                  <option value="1024x1024">1024x1024</option>
+                  <option value="1024x1536">1024x1536</option>
+                  <option value="1536x1024">1536x1024</option>
+                </select>
+              </label>
+
+              <label class="field">
+                <span>Quality</span>
+                <select id="image_quality" name="image_quality">
+                  <option value="auto">auto</option>
+                  <option value="low">low</option>
+                  <option value="medium">medium</option>
+                  <option value="high">high</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="row row-three">
+              <label class="field">
+                <span>Format</span>
+                <select id="image_format" name="image_format">
+                  <option value="png">png</option>
+                  <option value="jpeg">jpeg</option>
+                  <option value="webp">webp</option>
+                </select>
+              </label>
+
+              <label class="field">
+                <span>Background</span>
+                <select id="image_background" name="image_background">
+                  <option value="auto">auto</option>
+                  <option value="opaque">opaque</option>
+                  <option value="transparent">transparent</option>
+                </select>
+              </label>
+
+              <label class="field">
+                <span>Image Model</span>
+                <input id="image_model" name="image_model" type="text" placeholder="gpt-image-1">
+              </label>
+            </div>
+
+            <div class="row row-three">
+              <label class="field">
+                <span>Partial Images</span>
+                <select id="partial_images" name="partial_images">
+                  <option value="0">0</option>
+                  <option value="1">1</option>
+                  <option value="2">2</option>
+                  <option value="3">3</option>
+                </select>
+              </label>
+
+              <label class="field">
+                <span>Compression</span>
+                <input
+                  id="image_output_compression"
+                  name="image_output_compression"
+                  type="number"
+                  min="0"
+                  max="100"
+                  placeholder="100"
+                >
+              </label>
+
+              <label class="checkbox">
+                <input id="force_image_generation" name="force_image_generation" type="checkbox">
+                <span>Force image tool</span>
+              </label>
+            </div>
+          </section>
 
           <div class="row">
             <label class="field">
@@ -46,7 +191,7 @@
 
             <label class="checkbox">
               <input id="stream" name="stream" type="checkbox">
-              <span>Stream response</span>
+              <span>Stream response (OpenAI only)</span>
             </label>
           </div>
 
@@ -59,8 +204,13 @@
         </div>
 
         <label class="field">
-          <span>Response</span>
+          <span>Response Text</span>
           <pre id="response" class="response"></pre>
+        </label>
+
+        <label class="field">
+          <span>Response Images</span>
+          <div id="response-images" class="image-grid"></div>
         </label>
       </section>
     </main>

@@ -2,7 +2,7 @@
   "name": "ai_proxy",
   "version": "0.1.0",
   "private": true,
-  "description": "Minimal Cloud Run gateway for OpenAI with a tiny web UI.",
+  "description": "Minimal Cloud Run gateway for OpenAI, Anthropic, and Gemini with a tiny web UI.",
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
@@ -12,4 +12,3 @@
     "node": ">=20"
   }
 }
-
