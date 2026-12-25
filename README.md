@@ -7,17 +7,20 @@ See [API reference](./docs/api-reference.md) for the full request and response c
 ## What it includes
 
 - `GET /health` health check
+- `GET /providers` provider discovery
+- `GET /providers/:provider/models` model discovery for a provider
 - `POST /chat` chat endpoint for standard and streaming requests
 - `OPTIONS /chat` CORS preflight handler
 - server-side provider and model validation
 - server-side input and output limits
 - OpenAI Responses API integration
 - OpenAI image input and image generation support
+- opt-in OpenAI web search and reasoning controls
 - Anthropic Messages API integration
 - Gemini `generateContent` integration
 - `previous_response_id` pass-through for multi-turn follow-ups on OpenAI
 - `conversation_id` hashing into OpenAI `safety_identifier`
-- tiny static web UI for local testing
+- tiny static web UI for local testing, including model discovery, session memory, opt-in web search, and citation display
 
 ## Local run
 
@@ -39,16 +42,16 @@ Requirements:
    export PORT="8080"
    export HOST="0.0.0.0"
    export DEFAULT_PROVIDER="openai"
-   export OPENAI_DEFAULT_MODEL="gpt-5.4-mini"
-   export OPENAI_ALLOWED_MODELS="gpt-5.4-mini,gpt-5.4-nano"
-   export ANTHROPIC_DEFAULT_MODEL="claude-haiku-4-5-20251001"
-   export ANTHROPIC_ALLOWED_MODELS="claude-haiku-4-5-20251001"
+   export OPENAI_DEFAULT_MODEL="gpt-5.6-luna"
+   export OPENAI_ALLOWED_MODELS="gpt-6-luna,gpt-6-astra,gpt-5.6-sol,gpt-5.6-terra,gpt-5.6-luna,gpt-5.4-mini"
+   export ANTHROPIC_DEFAULT_MODEL="claude-sonnet-5"
+   export ANTHROPIC_ALLOWED_MODELS="claude-fable-5,claude-opus-5,claude-sonnet-5,claude-haiku-4-5-20251001"
    export GEMINI_DEFAULT_MODEL="gemini-2.5-flash"
    export GEMINI_ALLOWED_MODELS="gemini-2.5-flash"
    export ALLOWED_ORIGINS="https://your-app.example"
    export MAX_INPUT_CHARS="8000"
    export MAX_REQUEST_BYTES="26214400"
-   export MAX_OUTPUT_TOKENS="600"
+   export MAX_OUTPUT_TOKENS="2400"
    export OPENAI_API_BASE_URL="https://api.openai.com/v1"
    export ANTHROPIC_API_BASE_URL="https://api.anthropic.com/v1"
    export ANTHROPIC_API_VERSION="2023-06-01"
@@ -64,6 +67,10 @@ Environment variable conventions:
 - `OPENAI_API_BASE_URL`, `ANTHROPIC_API_BASE_URL`, `GEMINI_API_BASE_URL`: optional provider base URL overrides
 - `ANTHROPIC_API_VERSION`: optional Anthropic API version override
 - `ALLOWED_ORIGINS`, `MAX_INPUT_CHARS`, `MAX_REQUEST_BYTES`, `MAX_OUTPUT_TOKENS`: gateway-level controls
+
+The source-of-truth provider and model metadata lives in [`model-registry.js`](./model-registry.js). Environment allowlists can further restrict the active models exposed by the gateway, but cannot add models that are not in the registry.
+
+`MAX_OUTPUT_TOKENS` defaults to `600` when omitted. It is a server-side cap passed to the upstream provider; it is not client-controlled. For web-search or reasoning requests that need a longer answer, use a larger deployment value such as `2400` or `3000`.
 
 3. Start the server:
 
@@ -132,6 +139,68 @@ Returns:
 }
 ```
 
+### `GET /providers`
+
+Returns the providers configured by the gateway and links to each provider's model list:
+
+```json
+{
+  "providers": [
+    {
+      "id": "openai",
+      "display_name": "OpenAI",
+      "default_model": "gpt-5.6-luna",
+      "models_url": "/providers/openai/models"
+    },
+    {
+      "id": "anthropic",
+      "display_name": "Anthropic",
+      "default_model": "claude-sonnet-5",
+      "models_url": "/providers/anthropic/models"
+    },
+    {
+      "id": "gemini",
+      "display_name": "Google Gemini",
+      "default_model": "gemini-2.5-flash",
+      "models_url": "/providers/gemini/models"
+    }
+  ]
+}
+```
+
+### `GET /providers/:provider/models`
+
+Returns the active models allowed by the gateway for the selected provider. The response includes model IDs, lifecycle status, limits, supported upstream endpoints, and gateway capabilities.
+
+Clients should use the returned model `id` values exactly as provided. The list is filtered by the provider's environment allowlist, so it is the authoritative model picker for that gateway instance. OpenAI reasoning models also expose model-specific `reasoning.efforts`, `reasoning.modes`, and `reasoning.summaries` metadata.
+
+Discovery reports registered and allowed providers/models; it does not verify provider credentials. A provider can appear in discovery while `POST /chat` still returns `500` if its server-side API key is not configured.
+
+Example model entry:
+
+```json
+{
+  "id": "gpt-5.4-mini",
+  "display_name": "GPT-5.4 mini",
+  "status": "active",
+  "snapshot": "gpt-5.4-mini-2026-03-17",
+  "capabilities": {
+    "text_input": true,
+    "image_input": true,
+    "image_generation": true,
+    "web_search": true,
+    "streaming": true,
+    "conversation_continuation": true
+  },
+  "reasoning": {
+    "efforts": ["none", "low", "medium", "high", "xhigh"],
+    "summaries": ["auto"]
+  }
+}
+```
+
+The registry includes OpenAI's `gpt-6-luna`, `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, and retained `gpt-5.4-mini`; Anthropic's `claude-fable-5`, `claude-opus-5`, `claude-sonnet-5`, and retained `claude-haiku-4-5-20251001`; and the existing Gemini model.
+
 ### `POST /chat`
 
 This is the only application API clients should call.
@@ -158,17 +227,61 @@ Request fields:
 - `model` optional string; defaults to the provider-specific default model and must be in that provider's allowlist
 - `conversation_id` optional string; for OpenAI the server hashes it and sends it upstream as `safety_identifier`
 - `previous_response_id` optional string; used only for OpenAI follow-up turns on the same Responses API thread
-- `stream` optional boolean, defaults to `false`; currently supported only for `openai`
+- `stream` optional boolean, defaults to `false`; currently supported only for OpenAI models in the registry
 - `image_generation` optional object; OpenAI only
+- `reasoning` optional object; OpenAI only, and validated against the selected model
+- `tools` optional object or OpenAI-style array; currently supports only the opt-in `web_search` tool on OpenAI
 
 Input rules:
 
 - At least one of `message` or `input` must be supplied
 - `MAX_INPUT_CHARS` applies to text content only
 - `MAX_REQUEST_BYTES` applies to the raw JSON request body and matters for base64 image uploads
+- `MAX_OUTPUT_TOKENS` is enforced server-side; increase the deployment setting for long or reasoning-heavy answers
 - OpenAI image parts use `type: "image"` or `type: "input_image"` with exactly one of `image_url` or `file_id`
 - image detail levels currently supported by the gateway are `auto`, `low`, `high`, and `original`
 - Anthropic and Gemini remain text-only under the current gateway contract
+
+GPT-6 Astra (`gpt-6-astra`) supports reasoning efforts `low`, `medium`, `high`, `xhigh`, and `max`, with `standard` and `pro` modes. It does not support `none`. See the [official Astra guide](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6-astra). If your deployment sets `OPENAI_ALLOWED_MODELS`, add `gpt-6-astra` to that list to expose it in model discovery and the browser picker.
+
+Tool-enabled requests are opt-in. Existing requests that omit `reasoning` and `tools` retain their existing upstream payload and response shape.
+
+Canonical gateway form for web search:
+
+```json
+{
+  "provider": "openai",
+  "model": "gpt-5.4-mini",
+  "message": "What changed in the latest release?",
+  "reasoning": {
+    "effort": "medium",
+    "summary": "auto"
+  },
+  "tools": {
+    "web_search": {
+      "enabled": true,
+      "search_context_size": "medium",
+      "user_location": { "type": "approximate" }
+    }
+  }
+}
+```
+
+The gateway also accepts the direct OpenAI-style form you can copy from the API workbench:
+
+```json
+{
+  "tools": [
+    {
+      "type": "web_search",
+      "user_location": { "type": "approximate" },
+      "search_context_size": "medium"
+    }
+  ]
+}
+```
+
+Supported web-search options include `search_context_size` (`low`, `medium`, or `high`), approximate `user_location`, `filters.allowed_domains`, `filters.blocked_domains`, `external_web_access`, and `return_token_budget` (`default` or `unlimited`). Set `include_sources: true` in the gateway web-search object to include the complete upstream source list in the normalized response.
 
 Successful non-streaming response:
 
@@ -189,8 +302,28 @@ The `response` field is normalized across providers:
 
 - OpenAI: `output_text` with fallback to concatenated text from `output`
 - OpenAI images: collected from `output` items with `type: "image_generation_call"` into `images[]`
+- OpenAI web search: cited URLs are returned in `citations[]`; when requested, complete consulted sources are returned in `sources[]`
+- OpenAI reasoning summaries: returned in `reasoning_summary` when the upstream response includes one
 - Anthropic: concatenated text items from `content`
 - Gemini: concatenated text parts from `candidates[].content.parts`
+
+When web search is enabled, a successful non-streaming response may also include:
+
+```json
+{
+  "citations": [
+    {
+      "url": "https://example.com/article",
+      "title": "Example article",
+      "start_index": 42,
+      "end_index": 86
+    }
+  ],
+  "sources": []
+}
+```
+
+`citations` contains the URLs cited in the answer. `sources` is included only when `tools.web_search.include_sources` is `true` and contains the complete source metadata returned by OpenAI.
 
 Streaming response:
 
@@ -199,6 +332,7 @@ Streaming response:
 - response body is the OpenAI SSE stream forwarded through unchanged
 - response headers include `x-request-id`, `x-provider`, and `x-model`
 - useful client events include `response.output_text.delta`, `response.image_generation_call.partial_image`, and `response.output_item.done`
+- web-search citations are available in the final OpenAI message output item's `annotations`; clients that need normalized `citations[]` should use non-streaming mode or normalize the streamed output themselves
 
 Validation and error behavior:
 
@@ -230,6 +364,7 @@ Example error:
 - Call your own gateway endpoint, not the provider directly.
 - Do not send provider API keys from the client.
 - Use `message` for text-only flows and `input` for OpenAI multimodal flows.
+- Fetch `/providers` and the provider model endpoint before building a model picker; use the returned model IDs and capabilities rather than hardcoding them.
 - Persist the returned `response_id` and send it back later as `previous_response_id` for OpenAI follow-up turns.
 - Use a stable application-level `conversation_id` if you want consistent OpenAI safety attribution across turns.
 - Only request models that the gateway allowlist permits.
@@ -286,6 +421,27 @@ Text to image:
 }
 ```
 
+Web search:
+
+```json
+{
+  "provider": "openai",
+  "model": "gpt-5.4-mini",
+  "message": "Who is performing tonight and tomorrow at the Blue Note in New York? Return each show as JSON with time and cost.",
+  "reasoning": {
+    "effort": "medium",
+    "summary": "auto"
+  },
+  "tools": {
+    "web_search": {
+      "enabled": true,
+      "search_context_size": "medium",
+      "user_location": { "type": "approximate" }
+    }
+  }
+}
+```
+
 Image to image:
 
 ```json
@@ -317,6 +473,8 @@ Client handling rules:
 - Save `response_id` after successful OpenAI turns and send it back later as `previous_response_id`.
 - Use `message` for text-only flows and `input` for multimodal flows.
 - Keep provider API keys out of clients and inside this gateway only.
+
+The bundled browser test UI uses the discovery endpoint to populate a single model selector, remembers the provider and model in browser `sessionStorage` for the current tab, and shows web-search controls only for models advertising `capabilities.web_search`. This browser-only session memory is not part of the gateway API; mobile clients should persist their own selection if desired.
 
 ## Cloud Run setup
 
@@ -360,7 +518,7 @@ Client handling rules:
      --source . \
      --region "${REGION}" \
      --service-account "${SERVICE_ACCOUNT_EMAIL}" \
-     --set-env-vars "DEFAULT_PROVIDER=openai,OPENAI_DEFAULT_MODEL=gpt-5.4-mini,OPENAI_ALLOWED_MODELS=gpt-5.4-mini,gpt-5.4-nano,ANTHROPIC_DEFAULT_MODEL=claude-haiku-4-5-20251001,ANTHROPIC_ALLOWED_MODELS=claude-haiku-4-5-20251001,GEMINI_DEFAULT_MODEL=gemini-2.5-flash,GEMINI_ALLOWED_MODELS=gemini-2.5-flash,ALLOWED_ORIGINS=https://your-app.example" \
+     --set-env-vars "DEFAULT_PROVIDER=openai,OPENAI_DEFAULT_MODEL=gpt-5.6-luna,OPENAI_ALLOWED_MODELS=gpt-6-luna,gpt-6-astra,gpt-5.6-sol,gpt-5.6-terra,gpt-5.6-luna,gpt-5.4-mini,ANTHROPIC_DEFAULT_MODEL=claude-sonnet-5,ANTHROPIC_ALLOWED_MODELS=claude-fable-5,claude-opus-5,claude-sonnet-5,claude-haiku-4-5-20251001,GEMINI_DEFAULT_MODEL=gemini-2.5-flash,GEMINI_ALLOWED_MODELS=gemini-2.5-flash,ALLOWED_ORIGINS=https://your-app.example" \
      --set-secrets "OPENAI_API_KEY=OPENAI_API_KEY:latest,ANTHROPIC_API_KEY=ANTHROPIC_API_KEY:latest,GEMINI_API_KEY=GEMINI_API_KEY:latest" \
      --allow-unauthenticated
    ```
@@ -371,7 +529,7 @@ Client handling rules:
    gcloud run deploy "${SERVICE_NAME}" \
      --source . \
      --region "${REGION}" \
-     --update-env-vars "DEFAULT_PROVIDER=openai,OPENAI_DEFAULT_MODEL=gpt-5.4-mini,OPENAI_ALLOWED_MODELS=gpt-5.4-mini,gpt-5.4-nano,ANTHROPIC_DEFAULT_MODEL=claude-haiku-4-5-20251001,ANTHROPIC_ALLOWED_MODELS=claude-haiku-4-5-20251001,GEMINI_DEFAULT_MODEL=gemini-2.5-flash,GEMINI_ALLOWED_MODELS=gemini-2.5-flash" \
+     --update-env-vars "DEFAULT_PROVIDER=openai,OPENAI_DEFAULT_MODEL=gpt-5.6-luna,OPENAI_ALLOWED_MODELS=gpt-6-luna,gpt-6-astra,gpt-5.6-sol,gpt-5.6-terra,gpt-5.6-luna,gpt-5.4-mini,ANTHROPIC_DEFAULT_MODEL=claude-sonnet-5,ANTHROPIC_ALLOWED_MODELS=claude-fable-5,claude-opus-5,claude-sonnet-5,claude-haiku-4-5-20251001,GEMINI_DEFAULT_MODEL=gemini-2.5-flash,GEMINI_ALLOWED_MODELS=gemini-2.5-flash" \
      --update-secrets "OPENAI_API_KEY=OPENAI_API_KEY:latest,ANTHROPIC_API_KEY=ANTHROPIC_API_KEY:latest,GEMINI_API_KEY=GEMINI_API_KEY:latest"
    ```
 
@@ -409,7 +567,8 @@ Notes:
 
 - `--set-env-vars` and `--set-secrets` replace the existing full set for that deploy command.
 - `--update-env-vars` and `--update-secrets` are the safer choice for incremental updates.
-- If `OPENAI_ALLOWED_MODELS` is omitted, the OpenAI allowlist falls back to `ALLOWED_MODELS`; if neither is set, it defaults to `gpt-5.4-mini,gpt-5.4-nano` and still includes `OPENAI_DEFAULT_MODEL`.
+- If `OPENAI_ALLOWED_MODELS` is omitted, the OpenAI allowlist falls back to `ALLOWED_MODELS`; if neither is set, it includes the active OpenAI models in `model-registry.js` and the configured default.
+- For web-search or reasoning-heavy production requests, include `MAX_OUTPUT_TOKENS=2400` (or a value appropriate for your cost and latency budget) in the Cloud Run environment variables.
 - If you later want the gateway private, remove `--allow-unauthenticated` and front it with your chosen auth layer.
 
 ## Implementation notes

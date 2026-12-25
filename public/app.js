@@ -1,6 +1,7 @@
 const form = document.getElementById('chat-form');
 const providerInput = document.getElementById('provider');
 const modelInput = document.getElementById('model');
+const modelDiscoveryStatus = document.getElementById('model-discovery-status');
 const previousResponseIdInput = document.getElementById('previous_response_id');
 const messageInput = document.getElementById('message');
 const conversationIdInput = document.getElementById('conversation_id');
@@ -18,8 +19,14 @@ const imageModelInput = document.getElementById('image_model');
 const partialImagesInput = document.getElementById('partial_images');
 const imageOutputCompressionInput = document.getElementById('image_output_compression');
 const forceImageGenerationInput = document.getElementById('force_image_generation');
+const webSearchModule = document.getElementById('web-search-module');
+const enableWebSearchInput = document.getElementById('enable_web_search');
+const webSearchContextInput = document.getElementById('web_search_context');
+const webSearchLocationInput = document.getElementById('web_search_location');
+const webSearchSourcesInput = document.getElementById('web_search_sources');
 const selectedImagesOutput = document.getElementById('selected_images');
 const responseImagesOutput = document.getElementById('response-images');
+const responseCitationsOutput = document.getElementById('response-citations');
 const responseOutput = document.getElementById('response');
 const statusOutput = document.getElementById('status');
 const requestIdOutput = document.getElementById('request-id');
@@ -28,7 +35,12 @@ const submitButton = document.getElementById('submit');
 let isBusy = false;
 let isPreparingImages = false;
 let selectedImages = [];
+let availableModels = [];
+let modelsRequestNumber = 0;
 const renderedResponseImages = new Map();
+
+const SESSION_STATE_KEY = 'llm-gateway-test-session-v1';
+let sessionState = loadSessionState();
 
 function normalizeProvider(provider) {
   return provider.trim().toLowerCase();
@@ -46,6 +58,104 @@ function providerSupportsImages(provider) {
   return normalizeProvider(provider) === 'openai';
 }
 
+function providerSupportsWebSearch(provider) {
+  return normalizeProvider(provider) === 'openai';
+}
+
+function loadSessionState() {
+  const emptyState = { provider: '', models: {} };
+
+  try {
+    const rawState = sessionStorage.getItem(SESSION_STATE_KEY);
+    if (!rawState) {
+      return emptyState;
+    }
+
+    const parsedState = JSON.parse(rawState);
+    if (!parsedState || typeof parsedState !== 'object') {
+      return emptyState;
+    }
+
+    const models = {};
+    if (parsedState.models && typeof parsedState.models === 'object' && !Array.isArray(parsedState.models)) {
+      for (const [provider, model] of Object.entries(parsedState.models)) {
+        if (typeof provider === 'string' && typeof model === 'string') {
+          models[normalizeProvider(provider)] = model;
+        }
+      }
+    }
+
+    return {
+      provider: typeof parsedState.provider === 'string' ? normalizeProvider(parsedState.provider) : '',
+      models
+    };
+  } catch {
+    return emptyState;
+  }
+}
+
+function saveSessionState() {
+  try {
+    sessionStorage.setItem(SESSION_STATE_KEY, JSON.stringify(sessionState));
+  } catch {
+    // Session memory is helpful but must not prevent the GUI from working.
+  }
+}
+
+function rememberSessionSelection() {
+  const provider = normalizeProvider(providerInput.value || '');
+  if (!provider) {
+    return;
+  }
+
+  sessionState.provider = provider;
+  sessionState.models[provider] = modelInput.value.trim();
+  saveSessionState();
+}
+
+function renderModelOptions(models) {
+  clearNode(modelInput);
+
+  if (!models.length) {
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = 'No models available';
+    modelInput.appendChild(placeholder);
+    return;
+  }
+
+  for (const model of models) {
+    if (!model || typeof model.id !== 'string' || !model.id) {
+      continue;
+    }
+
+    const option = document.createElement('option');
+    option.value = model.id;
+    const displayName = typeof model.display_name === 'string' && model.display_name
+      ? model.display_name
+      : model.id;
+    option.textContent = `${displayName} — ${model.id}`;
+    modelInput.appendChild(option);
+  }
+}
+
+function setModelDiscoveryStatus(message) {
+  modelDiscoveryStatus.textContent = message;
+}
+
+function selectedModelSupportsWebSearch(provider) {
+  if (!providerSupportsWebSearch(provider)) {
+    return false;
+  }
+
+  if (!availableModels.length) {
+    return true;
+  }
+
+  const selectedModel = availableModels.find((model) => model.id === modelInput.value.trim());
+  return Boolean(selectedModel?.capabilities?.web_search);
+}
+
 function setBusy(nextBusy) {
   isBusy = nextBusy;
   syncUiState();
@@ -61,6 +171,7 @@ function syncUiState() {
   const supportsStreaming = providerSupportsStreaming(provider);
   const supportsPreviousResponseId = providerSupportsPreviousResponseId(provider);
   const supportsImages = providerSupportsImages(provider);
+  const supportsWebSearch = selectedModelSupportsWebSearch(provider);
 
   if (!supportsStreaming) {
     streamInput.checked = false;
@@ -74,16 +185,27 @@ function syncUiState() {
     generateImagesInput.checked = false;
   }
 
+  if (!supportsWebSearch) {
+    enableWebSearchInput.checked = false;
+  }
+
   const imageGenerationEnabled = supportsImages && generateImagesInput.checked;
+  const webSearchEnabled = supportsWebSearch && enableWebSearchInput.checked;
   const controlDisabled = isBusy || isPreparingImages;
 
   submitButton.disabled = controlDisabled;
+  modelInput.disabled = controlDisabled || availableModels.length === 0;
   streamInput.disabled = controlDisabled || !supportsStreaming;
   previousResponseIdInput.disabled = controlDisabled || !supportsPreviousResponseId;
   inputImagesInput.disabled = controlDisabled || !supportsImages;
   imageDetailInput.disabled = controlDisabled || !supportsImages;
   clearImagesButton.disabled = controlDisabled || selectedImages.length === 0;
   generateImagesInput.disabled = controlDisabled || !supportsImages;
+  webSearchModule.hidden = !supportsWebSearch;
+  enableWebSearchInput.disabled = controlDisabled || !supportsWebSearch;
+  webSearchContextInput.disabled = controlDisabled || !webSearchEnabled;
+  webSearchLocationInput.disabled = controlDisabled || !webSearchEnabled;
+  webSearchSourcesInput.disabled = controlDisabled || !webSearchEnabled;
 
   [
     imageActionInput,
@@ -99,6 +221,67 @@ function syncUiState() {
   });
 
   partialImagesInput.disabled = controlDisabled || !imageGenerationEnabled || !streamInput.checked;
+}
+
+async function loadProviderModels() {
+  const provider = normalizeProvider(providerInput.value || '');
+  const requestNumber = ++modelsRequestNumber;
+  availableModels = [];
+  renderModelOptions([]);
+  setModelDiscoveryStatus('Loading available models...');
+  syncUiState();
+
+  if (!provider) {
+    setModelDiscoveryStatus('Enter a provider to load its models.');
+    return;
+  }
+
+  try {
+    const response = await fetch(`/providers/${encodeURIComponent(provider)}/models`);
+    if (!response.ok) {
+      setModelDiscoveryStatus('Model discovery unavailable; no model can be selected.');
+      return;
+    }
+
+    const data = await response.json();
+    if (requestNumber !== modelsRequestNumber) {
+      return;
+    }
+
+    availableModels = Array.isArray(data.models) ? data.models : [];
+    renderModelOptions(availableModels);
+
+    const savedModel = sessionState.models[provider];
+    const availableModelIds = new Set(availableModels.map((model) => model?.id).filter(Boolean));
+    const preferredModels = [
+      savedModel,
+      modelInput.value.trim(),
+      typeof data.default_model === 'string' ? data.default_model : ''
+    ];
+    const preferredModel = preferredModels.find((model) => availableModelIds.has(model));
+    modelInput.value = preferredModel || '';
+    rememberSessionSelection();
+
+    setModelDiscoveryStatus(
+      availableModels.length
+        ? `${availableModels.length} model${availableModels.length === 1 ? '' : 's'} available.`
+        : 'No models were returned for this provider.'
+    );
+  } catch {
+    // Keep the model selector disabled rather than offering choices that may be invalid.
+    setModelDiscoveryStatus('Model discovery unavailable; no model can be selected.');
+  } finally {
+    if (requestNumber === modelsRequestNumber) {
+      syncUiState();
+    }
+  }
+}
+
+function handleProviderChange() {
+  const provider = normalizeProvider(providerInput.value || '');
+  modelInput.value = sessionState.models[provider] || '';
+  rememberSessionSelection();
+  loadProviderModels();
 }
 
 function setLatestResponseId(responseId) {
@@ -296,12 +479,115 @@ function renderResponseImages(images) {
   });
 }
 
+function clearResponseCitations() {
+  clearNode(responseCitationsOutput);
+  const placeholder = document.createElement('div');
+  placeholder.className = 'citation-empty';
+  placeholder.textContent = 'No web citations yet.';
+  responseCitationsOutput.appendChild(placeholder);
+}
+
+function normalizeCitation(citation) {
+  if (!citation || typeof citation !== 'object' || typeof citation.url !== 'string' || !citation.url) {
+    return null;
+  }
+
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(citation.url);
+  } catch {
+    return null;
+  }
+
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    return null;
+  }
+
+  return {
+    url: parsedUrl.href,
+    title: typeof citation.title === 'string' && citation.title ? citation.title : parsedUrl.hostname
+  };
+}
+
+function renderResponseCitations(citations, sources) {
+  const rawItems = Array.isArray(citations) && citations.length ? citations : sources;
+  const normalizedItems = [];
+  const seenUrls = new Set();
+
+  for (const item of rawItems || []) {
+    const normalized = normalizeCitation(item);
+    if (!normalized || seenUrls.has(normalized.url)) {
+      continue;
+    }
+    seenUrls.add(normalized.url);
+    normalizedItems.push(normalized);
+  }
+
+  if (!normalizedItems.length) {
+    clearResponseCitations();
+    return;
+  }
+
+  clearNode(responseCitationsOutput);
+  normalizedItems.forEach((citation, index) => {
+    const entry = document.createElement('div');
+    entry.className = 'citation-card';
+
+    const label = document.createElement('span');
+    label.className = 'citation-number';
+    label.textContent = `${index + 1}.`;
+
+    const link = document.createElement('a');
+    link.href = citation.url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = citation.title;
+
+    const url = document.createElement('span');
+    url.className = 'citation-url';
+    url.textContent = citation.url;
+
+    entry.append(label, link, url);
+    responseCitationsOutput.appendChild(entry);
+  });
+}
+
+function extractCitationsFromOutput(output) {
+  const citations = [];
+  const sources = [];
+
+  for (const item of output || []) {
+    if (!item || typeof item !== 'object') {
+      continue;
+    }
+
+    if (item.type === 'web_search_call' && Array.isArray(item.action?.sources)) {
+      sources.push(...item.action.sources);
+    }
+
+    if (!Array.isArray(item.content)) {
+      continue;
+    }
+
+    for (const contentItem of item.content) {
+      if (Array.isArray(contentItem?.annotations)) {
+        citations.push(
+          ...contentItem.annotations.filter((annotation) => annotation?.type === 'url_citation')
+        );
+      }
+    }
+  }
+
+  return { citations, sources };
+}
+
 function applyResponseMetadata(data) {
   if (data && typeof data.response_id === 'string') {
     setLatestResponseId(data.response_id);
   }
 
   renderResponseImages(data?.images);
+  renderResponseCitations(data?.citations, data?.sources);
 }
 
 function normalizeStreamingImageItem(item) {
@@ -439,6 +725,25 @@ function buildRequestPayload() {
     }
   }
 
+  if (selectedModelSupportsWebSearch(provider) && enableWebSearchInput.checked) {
+    const webSearch = {
+      enabled: true,
+      search_context_size: webSearchContextInput.value
+    };
+
+    if (webSearchLocationInput.checked) {
+      webSearch.user_location = { type: 'approximate' };
+    }
+
+    if (webSearchSourcesInput.checked) {
+      webSearch.include_sources = true;
+    }
+
+    payload.tools = {
+      web_search: webSearch
+    };
+  }
+
   return payload;
 }
 
@@ -482,6 +787,9 @@ function handleStreamingEvent(event) {
         upsertResponseImage(imageItem, `image-${index + 1}`);
       }
     });
+
+    const responseSources = extractCitationsFromOutput(event.response.output);
+    renderResponseCitations(responseSources.citations, responseSources.sources);
   }
 
   if (
@@ -502,6 +810,11 @@ function handleStreamingEvent(event) {
   }
 
   if (event.type === 'response.output_item.done') {
+    const itemSources = extractCitationsFromOutput(event.item ? [event.item] : []);
+    if (itemSources.citations.length || itemSources.sources.length) {
+      renderResponseCitations(itemSources.citations, itemSources.sources);
+    }
+
     const imageItem = normalizeStreamingImageItem(event.item);
     if (imageItem) {
       upsertResponseImage(imageItem, `image-${event.output_index + 1}`);
@@ -568,6 +881,7 @@ form.addEventListener('submit', async (event) => {
   responseOutput.textContent = '';
   requestIdOutput.textContent = '';
   clearResponseImages();
+  clearResponseCitations();
 
   const payload = buildRequestPayload();
 
@@ -587,7 +901,14 @@ form.addEventListener('submit', async (event) => {
 });
 
 providerInput.addEventListener('input', syncUiState);
+providerInput.addEventListener('change', handleProviderChange);
+modelInput.addEventListener('input', () => {
+  rememberSessionSelection();
+  syncUiState();
+});
+modelInput.addEventListener('change', rememberSessionSelection);
 generateImagesInput.addEventListener('change', syncUiState);
+enableWebSearchInput.addEventListener('change', syncUiState);
 inputImagesInput.addEventListener('change', async () => {
   await loadSelectedImages(inputImagesInput.files);
 });
@@ -595,4 +916,16 @@ clearImagesButton.addEventListener('click', clearSelectedImages);
 
 renderSelectedImages();
 clearResponseImages();
+clearResponseCitations();
+
+if (sessionState.provider) {
+  providerInput.value = sessionState.provider;
+}
+
+const initialProvider = normalizeProvider(providerInput.value || '');
+if (sessionState.models[initialProvider]) {
+  modelInput.value = sessionState.models[initialProvider];
+}
+
 syncUiState();
+loadProviderModels();

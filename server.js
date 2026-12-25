@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const http = require('node:http');
+const { MODEL_REGISTRY } = require('./model-registry');
 
 const PORT = Number(process.env.PORT || 8080);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -31,14 +32,9 @@ const STATIC_FILES = new Map([
   ['/styles.css', { file: 'styles.css', type: 'text/css; charset=utf-8' }]
 ]);
 
-function parseAllowedModels(rawValue, fallbackModel) {
-  const source = rawValue || fallbackModel;
-  return new Set(
-    source
-      .split(',')
-      .map((value) => value.trim())
-      .filter(Boolean)
-  );
+function parseModelIdList(rawValue) {
+  const source = rawValue || '';
+  return new Set(source.split(',').map((value) => value.trim()).filter(Boolean));
 }
 
 function normalizeProviderName(value) {
@@ -54,44 +50,65 @@ function normalizeProviderName(value) {
   return normalized;
 }
 
-const DEFAULT_OPENAI_MODEL = process.env.OPENAI_DEFAULT_MODEL || process.env.DEFAULT_MODEL || 'gpt-5.4-mini';
-const DEFAULT_OPENAI_ALLOWED_MODELS =
-  process.env.OPENAI_ALLOWED_MODELS ||
-  process.env.ALLOWED_MODELS ||
-  `${DEFAULT_OPENAI_MODEL},gpt-5.4-mini,gpt-5.4-nano`;
+function parseAllowedModels(rawValue, providerCatalog, fallbackModel) {
+  const configuredModels = rawValue
+    ? parseModelIdList(rawValue)
+    : new Set(Object.keys(providerCatalog.models));
+
+  if (fallbackModel) {
+    configuredModels.add(fallbackModel);
+  }
+
+  return new Set(
+    [...configuredModels].filter((model) => providerCatalog.models[model]?.status === 'active')
+  );
+}
+
+function buildProviderConfig({
+  providerId,
+  apiKey,
+  baseUrl,
+  apiVersion,
+  defaultModel,
+  allowedModels
+}) {
+  const catalog = MODEL_REGISTRY[providerId];
+
+  return {
+    ...catalog,
+    apiKey,
+    baseUrl,
+    ...(apiVersion ? { apiVersion } : {}),
+    defaultModel,
+    allowedModels: parseAllowedModels(allowedModels, catalog, defaultModel),
+    supportsPreviousResponseId: providerId === 'openai',
+    supportsStreaming: providerId === 'openai'
+  };
+}
 
 const PROVIDER_CONFIG = {
-  openai: {
+  openai: buildProviderConfig({
+    providerId: 'openai',
     apiKey: OPENAI_API_KEY,
     baseUrl: OPENAI_API_BASE_URL,
-    defaultModel: DEFAULT_OPENAI_MODEL,
-    allowedModels: parseAllowedModels(DEFAULT_OPENAI_ALLOWED_MODELS, DEFAULT_OPENAI_MODEL),
-    supportsPreviousResponseId: true,
-    supportsStreaming: true
-  },
-  anthropic: {
+    defaultModel: process.env.OPENAI_DEFAULT_MODEL || process.env.DEFAULT_MODEL || MODEL_REGISTRY.openai.default_model,
+    allowedModels: process.env.OPENAI_ALLOWED_MODELS || process.env.ALLOWED_MODELS
+  }),
+  anthropic: buildProviderConfig({
+    providerId: 'anthropic',
     apiKey: ANTHROPIC_API_KEY,
     baseUrl: ANTHROPIC_API_BASE_URL,
     apiVersion: ANTHROPIC_API_VERSION,
-    defaultModel: process.env.ANTHROPIC_DEFAULT_MODEL || 'claude-haiku-4-5-20251001',
-    allowedModels: parseAllowedModels(
-      process.env.ANTHROPIC_ALLOWED_MODELS,
-      process.env.ANTHROPIC_DEFAULT_MODEL || 'claude-haiku-4-5-20251001'
-    ),
-    supportsPreviousResponseId: false,
-    supportsStreaming: false
-  },
-  gemini: {
+    defaultModel: process.env.ANTHROPIC_DEFAULT_MODEL || MODEL_REGISTRY.anthropic.default_model,
+    allowedModels: process.env.ANTHROPIC_ALLOWED_MODELS
+  }),
+  gemini: buildProviderConfig({
+    providerId: 'gemini',
     apiKey: GEMINI_API_KEY,
     baseUrl: GEMINI_API_BASE_URL,
-    defaultModel: process.env.GEMINI_DEFAULT_MODEL || 'gemini-2.5-flash',
-    allowedModels: parseAllowedModels(
-      process.env.GEMINI_ALLOWED_MODELS,
-      process.env.GEMINI_DEFAULT_MODEL || 'gemini-2.5-flash'
-    ),
-    supportsPreviousResponseId: false,
-    supportsStreaming: false
-  }
+    defaultModel: process.env.GEMINI_DEFAULT_MODEL || MODEL_REGISTRY.gemini.default_model,
+    allowedModels: process.env.GEMINI_ALLOWED_MODELS
+  })
 };
 
 const DEFAULT_PROVIDER = PROVIDER_CONFIG[normalizeProviderName(process.env.DEFAULT_PROVIDER)]
@@ -107,6 +124,18 @@ const OPENAI_IMAGE_GENERATION_MODERATION_LEVELS = new Set(['auto', 'low']);
 const OPENAI_IMAGE_GENERATION_OUTPUT_FORMATS = new Set(['png', 'webp', 'jpeg']);
 const OPENAI_IMAGE_GENERATION_QUALITIES = new Set(['auto', 'low', 'medium', 'high']);
 const OPENAI_IMAGE_GENERATION_SIZES = new Set(['auto', '1024x1024', '1024x1536', '1536x1024']);
+const OPENAI_WEB_SEARCH_CONTEXT_SIZES = new Set(['low', 'medium', 'high']);
+const OPENAI_WEB_SEARCH_RETURN_TOKEN_BUDGETS = new Set(['default', 'unlimited']);
+const OPENAI_WEB_SEARCH_CONFIG_KEYS = new Set([
+  'type',
+  'enabled',
+  'search_context_size',
+  'user_location',
+  'filters',
+  'external_web_access',
+  'return_token_budget',
+  'include_sources'
+]);
 
 function buildCorsHeaders(request) {
   const origin = request.headers.origin;
@@ -118,7 +147,7 @@ function buildCorsHeaders(request) {
   if (ALLOWED_ORIGINS.has('*')) {
     return {
       'access-control-allow-origin': '*',
-      'access-control-allow-methods': 'POST, OPTIONS',
+      'access-control-allow-methods': 'GET, POST, OPTIONS',
       'access-control-allow-headers': 'content-type'
     };
   }
@@ -129,7 +158,7 @@ function buildCorsHeaders(request) {
 
   return {
     'access-control-allow-origin': origin,
-    'access-control-allow-methods': 'POST, OPTIONS',
+    'access-control-allow-methods': 'GET, POST, OPTIONS',
     'access-control-allow-headers': 'content-type',
     vary: 'Origin'
   };
@@ -187,6 +216,73 @@ function handleChatPreflight(request, response) {
     'content-length': 0
   });
   response.end();
+}
+
+function serializeModelForDiscovery(model, provider) {
+  return {
+    id: model.id,
+    display_name: model.display_name,
+    status: model.status,
+    ...(model.model_type ? { model_type: model.model_type } : {}),
+    ...(model.snapshot ? { snapshot: model.snapshot } : {}),
+    ...(model.description ? { description: model.description } : {}),
+    ...(model.context_window ? { context_window: model.context_window } : {}),
+    ...(model.max_input_tokens ? { max_input_tokens: model.max_input_tokens } : {}),
+    ...(model.max_output_tokens ? { max_output_tokens: model.max_output_tokens } : {}),
+    input_modalities: model.input_modalities || [],
+    output_modalities: model.output_modalities || [],
+    supported_endpoints: model.supported_endpoints || (provider.transport?.endpoint ? [provider.transport.endpoint] : []),
+    capabilities: model.capabilities || {},
+    ...(model.reasoning ? { reasoning: model.reasoning } : {})
+  };
+}
+
+function getAvailableModels(providerId) {
+  const provider = MODEL_REGISTRY[providerId];
+  const providerConfig = PROVIDER_CONFIG[providerId];
+
+  return Object.values(provider.models)
+    .filter((model) => model.status === 'active' && providerConfig.allowedModels.has(model.id))
+    .map((model) => serializeModelForDiscovery(model, provider));
+}
+
+function buildProviderDiscoveryPayload() {
+  return {
+    providers: Object.values(MODEL_REGISTRY).map((provider) => ({
+      id: provider.id,
+      display_name: provider.display_name,
+      default_model: PROVIDER_CONFIG[provider.id].defaultModel,
+      models_url: `/providers/${provider.id}/models`
+    }))
+  };
+}
+
+function buildProviderModelsDiscoveryPayload(providerId) {
+  const provider = MODEL_REGISTRY[providerId];
+  return {
+    provider: provider.id,
+    display_name: provider.display_name,
+    default_model: PROVIDER_CONFIG[providerId].defaultModel,
+    models: getAvailableModels(providerId)
+  };
+}
+
+function handleProviderModels(request, response, rawProviderId) {
+  let providerId;
+
+  try {
+    providerId = normalizeProviderName(decodeURIComponent(rawProviderId));
+  } catch {
+    sendJson(request, response, 404, { error: 'provider not found' });
+    return;
+  }
+
+  if (!SUPPORTED_PROVIDERS.has(providerId)) {
+    sendJson(request, response, 404, { error: 'provider not found' });
+    return;
+  }
+
+  sendJson(request, response, 200, buildProviderModelsDiscoveryPayload(providerId));
 }
 
 function parseJson(request) {
@@ -266,6 +362,210 @@ function normalizeIntegerInRange(value, minimum, maximum, fieldName) {
   }
 
   return value;
+}
+
+function normalizeDomainList(value, fieldName) {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 100) {
+    throw new Error(`${fieldName} must be a non-empty array with at most 100 domains`);
+  }
+
+  return value.map((domain, index) => {
+    if (typeof domain !== 'string' || !domain.trim()) {
+      throw new Error(`${fieldName}[${index}] must be a non-empty string`);
+    }
+
+    const normalized = domain.trim();
+    if (normalized.includes('://') || normalized.includes('/')) {
+      throw new Error(`${fieldName}[${index}] must be a domain without a URL scheme or path`);
+    }
+
+    return normalized;
+  });
+}
+
+function normalizeWebSearchConfig(value) {
+  if (value === false || value === undefined || value === null) {
+    return undefined;
+  }
+
+  if (!isPlainObject(value)) {
+    throw new Error('tools.web_search must be an object');
+  }
+
+  if (value.type !== undefined && value.type !== 'web_search') {
+    throw new Error('tools.web_search.type must be web_search');
+  }
+
+  if (value.enabled !== undefined && typeof value.enabled !== 'boolean') {
+    throw new Error('tools.web_search.enabled must be a boolean');
+  }
+
+  if (value.enabled === false) {
+    return undefined;
+  }
+
+  const config = {};
+  const searchContextSize = normalizeEnumValue(
+    value.search_context_size,
+    OPENAI_WEB_SEARCH_CONTEXT_SIZES,
+    'tools.web_search.search_context_size'
+  );
+  if (searchContextSize) {
+    config.search_context_size = searchContextSize;
+  }
+
+  if (value.user_location !== undefined) {
+    if (!isPlainObject(value.user_location) || value.user_location.type !== 'approximate') {
+      throw new Error('tools.web_search.user_location.type must be approximate');
+    }
+
+    const location = { type: 'approximate' };
+    for (const field of ['country', 'city', 'region', 'timezone']) {
+      const normalized = normalizeOptionalString(value.user_location[field]);
+      if (normalized) {
+        location[field] = normalized;
+      }
+    }
+    config.user_location = location;
+  }
+
+  if (value.filters !== undefined) {
+    if (!isPlainObject(value.filters)) {
+      throw new Error('tools.web_search.filters must be an object');
+    }
+
+    const filters = {};
+    if (value.filters.allowed_domains !== undefined) {
+      filters.allowed_domains = normalizeDomainList(
+        value.filters.allowed_domains,
+        'tools.web_search.filters.allowed_domains'
+      );
+    }
+    if (value.filters.blocked_domains !== undefined) {
+      filters.blocked_domains = normalizeDomainList(
+        value.filters.blocked_domains,
+        'tools.web_search.filters.blocked_domains'
+      );
+    }
+    if (Object.keys(filters).length > 0) {
+      config.filters = filters;
+    }
+  }
+
+  if (value.external_web_access !== undefined) {
+    if (typeof value.external_web_access !== 'boolean') {
+      throw new Error('tools.web_search.external_web_access must be a boolean');
+    }
+    config.external_web_access = value.external_web_access;
+  }
+
+  const returnTokenBudget = normalizeEnumValue(
+    value.return_token_budget,
+    OPENAI_WEB_SEARCH_RETURN_TOKEN_BUDGETS,
+    'tools.web_search.return_token_budget'
+  );
+  if (returnTokenBudget) {
+    config.return_token_budget = returnTokenBudget;
+  }
+
+  if (value.include_sources !== undefined) {
+    if (typeof value.include_sources !== 'boolean') {
+      throw new Error('tools.web_search.include_sources must be a boolean');
+    }
+    config.include_sources = value.include_sources;
+  }
+
+  return config;
+}
+
+function normalizeToolsConfig(value, provider, modelDefinition) {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+
+  let webSearchValue;
+
+  if (Array.isArray(value)) {
+    if (value.length === 0) {
+      return undefined;
+    }
+
+    if (value.length !== 1 || !isPlainObject(value[0]) || value[0].type !== 'web_search') {
+      throw new Error('tools currently supports only one web_search tool');
+    }
+
+    webSearchValue = value[0];
+  } else if (isPlainObject(value) && Object.prototype.hasOwnProperty.call(value, 'web_search')) {
+    const unsupportedKeys = Object.keys(value).filter((key) => key !== 'web_search');
+    if (unsupportedKeys.length > 0) {
+      throw new Error(`unsupported tools: ${unsupportedKeys.join(', ')}`);
+    }
+    webSearchValue = value.web_search;
+  } else if (isPlainObject(value)) {
+    const unsupportedKeys = Object.keys(value).filter((key) => !OPENAI_WEB_SEARCH_CONFIG_KEYS.has(key));
+    if (unsupportedKeys.length > 0) {
+      throw new Error(`unsupported tools: ${unsupportedKeys.join(', ')}`);
+    }
+    webSearchValue = value;
+  } else {
+    throw new Error('tools must be an array or object');
+  }
+
+  const webSearch = normalizeWebSearchConfig(webSearchValue);
+  if (!webSearch) {
+    return undefined;
+  }
+
+  if (provider !== 'openai' || !modelDefinition?.capabilities?.web_search) {
+    throw new Error(`web_search is not supported for provider/model: ${provider}/${modelDefinition?.id || 'unknown'}`);
+  }
+
+  return { webSearch };
+}
+
+function normalizeReasoningConfig(value, provider, modelDefinition) {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+
+  if (!isPlainObject(value)) {
+    throw new Error('reasoning must be an object');
+  }
+
+  if (provider !== 'openai' || !modelDefinition?.reasoning) {
+    throw new Error(`reasoning is not supported for provider/model: ${provider}/${modelDefinition?.id || 'unknown'}`);
+  }
+
+  const config = {};
+  const supported = modelDefinition.reasoning;
+  const effort = normalizeEnumValue(
+    value.effort,
+    new Set(supported.efforts || []),
+    `reasoning.effort for ${modelDefinition.id}`
+  );
+  if (effort) {
+    config.effort = effort;
+  }
+
+  const mode = normalizeEnumValue(
+    value.mode,
+    new Set(supported.modes || []),
+    `reasoning.mode for ${modelDefinition.id}`
+  );
+  if (mode) {
+    config.mode = mode;
+  }
+
+  const summary = normalizeEnumValue(
+    value.summary,
+    new Set(supported.summaries || []),
+    `reasoning.summary for ${modelDefinition.id}`
+  );
+  if (summary) {
+    config.summary = summary;
+  }
+
+  return Object.keys(config).length > 0 ? config : undefined;
 }
 
 function normalizeOpenAiInputContentPart(part, pathLabel, stats) {
@@ -568,6 +868,33 @@ function buildOpenAiImageGenerationTool(config) {
   };
 }
 
+function buildOpenAiWebSearchTool(config) {
+  return {
+    type: 'web_search',
+    ...(config.search_context_size ? { search_context_size: config.search_context_size } : {}),
+    ...(config.user_location ? { user_location: config.user_location } : {}),
+    ...(config.filters ? { filters: config.filters } : {}),
+    ...(config.external_web_access !== undefined
+      ? { external_web_access: config.external_web_access }
+      : {}),
+    ...(config.return_token_budget ? { return_token_budget: config.return_token_budget } : {})
+  };
+}
+
+function buildOpenAiTools({ imageGeneration, tools }) {
+  const upstreamTools = [];
+
+  if (tools?.webSearch) {
+    upstreamTools.push(buildOpenAiWebSearchTool(tools.webSearch));
+  }
+
+  if (imageGeneration) {
+    upstreamTools.push(buildOpenAiImageGenerationTool(imageGeneration));
+  }
+
+  return upstreamTools;
+}
+
 function buildUserIdentifier(rawId) {
   if (typeof rawId !== 'string' || !rawId.trim()) {
     return undefined;
@@ -608,6 +935,98 @@ function extractResponseText(upstreamJson) {
   }
 
   return text;
+}
+
+function extractOpenAiResponseCitations(upstreamJson) {
+  if (!upstreamJson || typeof upstreamJson !== 'object' || !Array.isArray(upstreamJson.output)) {
+    return [];
+  }
+
+  const citations = [];
+  const seen = new Set();
+
+  for (const item of upstreamJson.output) {
+    if (!item || typeof item !== 'object' || !Array.isArray(item.content)) {
+      continue;
+    }
+
+    for (const contentItem of item.content) {
+      if (!contentItem || typeof contentItem !== 'object' || !Array.isArray(contentItem.annotations)) {
+        continue;
+      }
+
+      for (const annotation of contentItem.annotations) {
+        if (
+          !annotation ||
+          typeof annotation !== 'object' ||
+          annotation.type !== 'url_citation' ||
+          typeof annotation.url !== 'string' ||
+          !annotation.url
+        ) {
+          continue;
+        }
+
+        const key = [annotation.url, annotation.start_index, annotation.end_index].join('|');
+        if (seen.has(key)) {
+          continue;
+        }
+        seen.add(key);
+
+        citations.push({
+          url: annotation.url,
+          ...(typeof annotation.title === 'string' ? { title: annotation.title } : {}),
+          ...(Number.isInteger(annotation.start_index) ? { start_index: annotation.start_index } : {}),
+          ...(Number.isInteger(annotation.end_index) ? { end_index: annotation.end_index } : {})
+        });
+      }
+    }
+  }
+
+  return citations;
+}
+
+function extractOpenAiWebSearchSources(upstreamJson) {
+  if (!upstreamJson || typeof upstreamJson !== 'object' || !Array.isArray(upstreamJson.output)) {
+    return [];
+  }
+
+  const sources = [];
+  for (const item of upstreamJson.output) {
+    if (
+      !item ||
+      typeof item !== 'object' ||
+      item.type !== 'web_search_call' ||
+      !item.action ||
+      !Array.isArray(item.action.sources)
+    ) {
+      continue;
+    }
+
+    sources.push(...item.action.sources);
+  }
+
+  return sources;
+}
+
+function extractOpenAiReasoningSummary(upstreamJson) {
+  if (!upstreamJson || typeof upstreamJson !== 'object' || !Array.isArray(upstreamJson.output)) {
+    return '';
+  }
+
+  const summaries = [];
+  for (const item of upstreamJson.output) {
+    if (!item || item.type !== 'reasoning' || !Array.isArray(item.summary)) {
+      continue;
+    }
+
+    for (const summary of item.summary) {
+      if (summary && typeof summary.text === 'string' && summary.text) {
+        summaries.push(summary.text);
+      }
+    }
+  }
+
+  return summaries.join('\n\n');
 }
 
 function extractAnthropicResponseText(upstreamJson) {
@@ -710,7 +1129,7 @@ function buildChatResponsePayload(requestPayload, upstreamJson) {
     case 'openai': {
       const responseText = extractResponseText(upstreamJson);
       const images = extractOpenAiResponseImages(upstreamJson, requestPayload);
-      return {
+      const responsePayload = {
         response: responseText,
         images,
         request_id: requestPayload.requestId,
@@ -720,6 +1139,20 @@ function buildChatResponsePayload(requestPayload, upstreamJson) {
         previous_response_id: upstreamJson.previous_response_id || requestPayload.previousResponseId || null,
         conversation_id: requestPayload.conversationId || null
       };
+
+      if (requestPayload.tools?.webSearch) {
+        responsePayload.citations = extractOpenAiResponseCitations(upstreamJson);
+        if (requestPayload.tools.webSearch.include_sources) {
+          responsePayload.sources = extractOpenAiWebSearchSources(upstreamJson);
+        }
+      }
+
+      const reasoningSummary = extractOpenAiReasoningSummary(upstreamJson);
+      if (reasoningSummary) {
+        responsePayload.reasoning_summary = reasoningSummary;
+      }
+
+      return responsePayload;
     }
     case 'anthropic':
       return {
@@ -767,21 +1200,29 @@ function validateChatPayload(payload) {
     const providerConfig = PROVIDER_CONFIG[provider];
     const model =
       typeof payload.model === 'string' && payload.model.trim() ? payload.model.trim() : providerConfig.defaultModel;
-    const stream = Boolean(payload.stream);
+    const stream = payload.stream === undefined ? false : payload.stream;
+    if (typeof stream !== 'boolean') {
+      return { error: 'stream must be a boolean' };
+    }
+
     const conversationId = normalizeOptionalString(payload.conversation_id);
     const previousResponseId = normalizeOptionalString(payload.previous_response_id);
     const normalizedInput = normalizeOpenAiInput(payload);
     const imageGeneration = normalizeImageGenerationConfig(payload.image_generation);
+    const modelDefinition = providerConfig.models[model];
 
     if (normalizedInput.textLength > MAX_INPUT_CHARS) {
       return { error: `text input exceeds ${MAX_INPUT_CHARS} characters` };
     }
 
-    if (!providerConfig.allowedModels.has(model)) {
+    if (!modelDefinition || !providerConfig.allowedModels.has(model)) {
       return { error: 'model is not allowed' };
     }
 
-    if (stream && !providerConfig.supportsStreaming) {
+    const reasoning = normalizeReasoningConfig(payload.reasoning, provider, modelDefinition);
+    const tools = normalizeToolsConfig(payload.tools, provider, modelDefinition);
+
+    if (stream && !modelDefinition.capabilities.streaming) {
       return { error: `stream is not supported for provider: ${provider}` };
     }
 
@@ -789,7 +1230,7 @@ function validateChatPayload(payload) {
       return { error: `image_generation is not supported for provider: ${provider}` };
     }
 
-    if (normalizedInput.hasImageInput && provider !== 'openai') {
+    if (normalizedInput.hasImageInput && !modelDefinition.capabilities.image_input) {
       return { error: `image input is not supported for provider: ${provider}` };
     }
 
@@ -803,12 +1244,15 @@ function validateChatPayload(payload) {
       value: {
         provider,
         model,
+        modelDefinition,
         stream,
         conversationId,
         previousResponseId,
         message: normalizedInput.message,
         input: normalizedInput.input,
-        imageGeneration
+        imageGeneration,
+        reasoning,
+        tools
       }
     };
   } catch (error) {
@@ -816,7 +1260,23 @@ function validateChatPayload(payload) {
   }
 }
 
-async function callOpenAiChat({ input, model, stream, conversationId, previousResponseId, imageGeneration, requestId }) {
+function buildProviderEndpoint(providerConfig, modelDefinition) {
+  const endpoint = modelDefinition?.api_endpoint || providerConfig.transport.endpoint;
+  return `${providerConfig.baseUrl.replace(/\/$/, '')}/${endpoint.replace(/^\//, '')}`;
+}
+
+async function callOpenAiChat({
+  input,
+  model,
+  modelDefinition,
+  stream,
+  conversationId,
+  previousResponseId,
+  imageGeneration,
+  reasoning,
+  tools,
+  requestId
+}) {
   if (!PROVIDER_CONFIG.openai.apiKey) {
     const error = new Error('OPENAI_API_KEY is not configured');
     error.statusCode = 500;
@@ -839,9 +1299,16 @@ async function callOpenAiChat({ input, model, stream, conversationId, previousRe
     payload.previous_response_id = previousResponseId;
   }
 
-  if (imageGeneration) {
-    payload.tools = [buildOpenAiImageGenerationTool(imageGeneration)];
+  const upstreamTools = buildOpenAiTools({ imageGeneration, tools });
+  if (upstreamTools.length > 0) {
+    payload.tools = upstreamTools;
+  }
 
+  if (reasoning) {
+    payload.reasoning = reasoning;
+  }
+
+  if (imageGeneration) {
     if (imageGeneration.force) {
       payload.tool_choice = {
         type: 'image_generation'
@@ -849,7 +1316,11 @@ async function callOpenAiChat({ input, model, stream, conversationId, previousRe
     }
   }
 
-  const upstreamResponse = await fetch(`${PROVIDER_CONFIG.openai.baseUrl}/responses`, {
+  if (tools?.webSearch?.include_sources) {
+    payload.include = ['web_search_call.action.sources'];
+  }
+
+  const upstreamResponse = await fetch(buildProviderEndpoint(PROVIDER_CONFIG.openai, modelDefinition), {
     method: 'POST',
     headers: {
       authorization: `Bearer ${PROVIDER_CONFIG.openai.apiKey}`,
@@ -862,14 +1333,14 @@ async function callOpenAiChat({ input, model, stream, conversationId, previousRe
   return upstreamResponse;
 }
 
-async function callAnthropicChat({ message, model, requestId }) {
+async function callAnthropicChat({ message, model, modelDefinition, requestId }) {
   if (!PROVIDER_CONFIG.anthropic.apiKey) {
     const error = new Error('ANTHROPIC_API_KEY is not configured');
     error.statusCode = 500;
     throw error;
   }
 
-  return fetch(`${PROVIDER_CONFIG.anthropic.baseUrl}/messages`, {
+  return fetch(buildProviderEndpoint(PROVIDER_CONFIG.anthropic, modelDefinition), {
     method: 'POST',
     headers: {
       'x-api-key': PROVIDER_CONFIG.anthropic.apiKey,
@@ -890,16 +1361,16 @@ async function callAnthropicChat({ message, model, requestId }) {
   });
 }
 
-async function callGeminiChat({ message, model, requestId }) {
+async function callGeminiChat({ message, model, modelDefinition, requestId }) {
   if (!PROVIDER_CONFIG.gemini.apiKey) {
     const error = new Error('GEMINI_API_KEY is not configured');
     error.statusCode = 500;
     throw error;
   }
 
-  const endpoint = `${PROVIDER_CONFIG.gemini.baseUrl.replace(/\/$/, '')}/models/${encodeURIComponent(
-    model
-  )}:generateContent`;
+  const endpoint = `${PROVIDER_CONFIG.gemini.baseUrl.replace(/\/$/, '')}/models/${encodeURIComponent(model)}:${
+    modelDefinition?.api_endpoint || PROVIDER_CONFIG.gemini.transport.endpoint
+  }`;
 
   return fetch(endpoint, {
     method: 'POST',
@@ -1052,7 +1523,23 @@ const server = http.createServer(async (request, response) => {
     return;
   }
 
-  if (request.method === 'OPTIONS' && url.pathname === '/chat') {
+  if (request.method === 'GET' && url.pathname === '/providers') {
+    sendJson(request, response, 200, buildProviderDiscoveryPayload());
+    return;
+  }
+
+  const providerModelsMatch = url.pathname.match(/^\/providers\/([^/]+)\/models$/);
+  if (request.method === 'GET' && providerModelsMatch) {
+    handleProviderModels(request, response, providerModelsMatch[1]);
+    return;
+  }
+
+  if (
+    request.method === 'OPTIONS' &&
+    (url.pathname === '/chat' ||
+      url.pathname === '/providers' ||
+      Boolean(providerModelsMatch))
+  ) {
     handleChatPreflight(request, response);
     return;
   }
@@ -1079,8 +1566,18 @@ if (require.main === module) {
 module.exports = {
   buildChatResponsePayload,
   buildOpenAiImageGenerationTool,
+  buildOpenAiTools,
+  buildOpenAiWebSearchTool,
+  buildProviderDiscoveryPayload,
+  buildProviderModelsDiscoveryPayload,
+  extractOpenAiReasoningSummary,
+  extractOpenAiResponseCitations,
+  extractOpenAiWebSearchSources,
   extractOpenAiResponseImages,
+  MODEL_REGISTRY,
   normalizeImageGenerationConfig,
   normalizeOpenAiInput,
+  normalizeReasoningConfig,
+  normalizeToolsConfig,
   validateChatPayload
 };

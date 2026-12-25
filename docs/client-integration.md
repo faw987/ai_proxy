@@ -13,7 +13,40 @@ The client must call this service's `POST /chat` endpoint. It must not call prov
 - Local: `http://localhost:8080/chat`
 - Deployed: `<your-gateway-base-url>/chat`
 
-For browser clients, the gateway also handles `OPTIONS /chat` CORS preflight requests.
+For browser clients, the gateway also handles `OPTIONS` preflight requests for `/chat`, `/providers`, and `/providers/:provider/models`.
+
+## Model discovery
+
+Clients can discover the provider and model options exposed by this gateway instead of hardcoding model IDs:
+
+- `GET /providers`
+- `GET /providers/:provider/models`
+
+The model response includes the model ID, display name, status, limits, supported upstream endpoints, and gateway capabilities. Clients should use the returned model IDs exactly as provided.
+
+Recommended discovery flow:
+
+1. Fetch `GET /providers` when the client starts or refreshes its configuration.
+2. Fetch `GET /providers/{provider}/models` after the user chooses a provider.
+3. Populate the model picker from `models[].id` and display `models[].display_name`.
+4. Use `default_model` when no model has been selected yet.
+5. Use `models[].capabilities` to show or hide image, web-search, streaming, and continuation controls.
+6. Use `models[].reasoning` to populate model-specific reasoning controls instead of assuming every model accepts the same values.
+
+The returned model list is already filtered by the gateway's environment allowlist. If discovery fails, the client should show an error or retry rather than inventing model IDs.
+
+Discovery does not verify provider credentials. A provider may appear in the list while chat requests for it still fail with `500` until the server-side API key is configured.
+
+Example capability check:
+
+```text
+if model.capabilities.web_search == true:
+    show web-search controls
+else:
+    hide web-search controls
+```
+
+The bundled browser test UI uses this flow, displays one real model selector, and remembers the provider/model choice in browser `sessionStorage` for the current tab. That browser behavior is not a server-side session feature; an iOS app should persist its own selection if desired.
 
 ## Request contract
 
@@ -69,6 +102,8 @@ Field rules:
 - `previous_response_id`: optional response id from the prior successful assistant turn; use it only for OpenAI follow-up turns
 - `stream`: optional boolean; currently supported only for `openai`
 - `image_generation`: optional object; currently supported only for `openai`
+- `reasoning`: optional object; currently supported only for OpenAI reasoning models and validated against the selected model's discovery metadata
+- `tools`: optional object or OpenAI-style array; currently supports only OpenAI `web_search`
 
 Input rules:
 
@@ -78,12 +113,22 @@ Input rules:
 - Image parts must supply exactly one of `image_url` or `file_id`.
 - `detail` may be `auto`, `low`, `high`, or `original`.
 - For Anthropic and Gemini, image inputs are not yet supported.
+- The gateway's `MAX_OUTPUT_TOKENS` setting defaults to `600` and is not client-controlled. Deploy a larger value, such as `2400`, for long or reasoning-heavy responses.
 
 `image_generation` rules:
 
 - Set `enabled: true` to expose the OpenAI image generation tool.
 - Set `force: true` if the client requires an image tool call.
 - Useful fields are `action`, `size`, `quality`, `output_format`, `background`, `output_compression`, `partial_images`, and `model`.
+
+`reasoning` and `tools` rules:
+
+- Send reasoning settings only when the selected model advertises the requested values.
+- Web search is explicit opt-in; omitting `tools` preserves the existing behavior.
+- The canonical gateway form is `tools.web_search` with `enabled`, `search_context_size`, optional `user_location`, optional domain filters, and optional `include_sources`.
+- The gateway also accepts a one-element OpenAI-style array containing `{ "type": "web_search" }`.
+- The gateway does not pass arbitrary tool definitions through.
+- Web search is currently supported only for OpenAI models whose discovery metadata includes `capabilities.web_search: true`.
 
 ## Non-streaming behavior
 
@@ -125,6 +170,9 @@ Client requirements:
 - Save `response_id` after every successful OpenAI assistant turn.
 - Send that saved value back later as `previous_response_id` only when the provider is `openai`.
 - Log or surface `request_id` for debugging.
+- If the response includes `citations`, render the cited URLs as visible, clickable links.
+- If the response includes `sources`, use them as the complete consulted-source list; they appear only when requested with `tools.web_search.include_sources: true`.
+- If the response includes `reasoning_summary`, treat it as optional explanatory output, not as the model's hidden chain of thought.
 
 ## Streaming behavior
 
@@ -137,6 +185,7 @@ The gateway returns server-sent events and forwards the OpenAI stream through. T
 - show partial images on `response.image_generation_call.partial_image`
 - capture final image outputs from `response.output_item.done` when `item.type === "image_generation_call"`
 - capture the response id from `response.created` or `response.completed`
+- for web search, inspect the final message item's `content[].annotations[]` for `type: "url_citation"` and render those links
 - stop on `data: [DONE]`
 
 Response headers to expect:
@@ -151,15 +200,15 @@ Response headers to expect:
 If the client runs in a browser:
 
 - send requests to the gateway origin, not the upstream provider
-- expect the browser to send `OPTIONS /chat` before `POST /chat` when needed
+- expect the browser to send `OPTIONS` before cross-origin `GET` or `POST` requests when needed
 - configure the server's `ALLOWED_ORIGINS` env var to include the browser origin in production
 - use a comma-separated allowlist such as `https://app.example.com,https://admin.example.com` when more than one origin needs access
 - expect preflight to fail with `403 Origin not allowed` if the browser origin is not on the allowlist
 
-Headers exposed by the gateway for browser requests:
+CORS response headers for browser requests:
 
 - `Access-Control-Allow-Origin`
-- `Access-Control-Allow-Methods: POST, OPTIONS`
+- `Access-Control-Allow-Methods: GET, POST, OPTIONS`
 - `Access-Control-Allow-Headers: content-type`
 
 The same CORS logic is applied to streaming responses. `GET /health` and static files also include CORS headers when the request includes an allowed `Origin`.
@@ -217,6 +266,70 @@ curl -X POST http://localhost:8080/chat \
   }'
 ```
 
+### Web search
+
+Web search is opt-in and only changes requests that include the new `tools` field. The gateway accepts the same hosted-tool shape used by the OpenAI Responses API:
+
+```bash
+curl -X POST http://localhost:8080/chat \
+  -H "content-type: application/json" \
+  -d '{
+    "provider": "openai",
+    "model": "gpt-5.4-mini",
+    "message": "What changed in the latest release?",
+    "reasoning": {
+      "effort": "medium",
+      "summary": "auto"
+    },
+    "tools": {
+      "web_search": {
+        "enabled": true,
+        "search_context_size": "medium",
+        "user_location": { "type": "approximate" }
+      }
+    }
+  }'
+```
+
+For a non-streaming response, cited links appear in `citations[]`. Add `"include_sources": true` inside `tools.web_search` when the client also needs the complete source list. Streaming requests continue to forward the upstream OpenAI event stream unchanged.
+
+For a response that must be parsed as JSON, request that format in the prompt and allocate enough server-side `MAX_OUTPUT_TOKENS` for both reasoning and the visible JSON. The gateway currently does not expose a client-controlled `response_format` field.
+
+## iOS handoff notes
+
+An iOS client can use the same JSON contract with `URLSession`:
+
+- Keep the gateway base URL in app configuration; do not embed provider API keys.
+- Fetch provider/model discovery before presenting provider and model pickers.
+- Persist the selected provider/model locally with `UserDefaults` if the choice should survive app launches.
+- Build `POST /chat` with `Encodable` models and omit optional fields when they are not being used.
+- Start with `stream: false` for the simplest integration and normalized `citations[]` responses.
+- When streaming is needed, use `URLSession.bytes(for:)` and parse the gateway's SSE events; the gateway forwards OpenAI events unchanged.
+- Store the latest OpenAI `response_id` per conversation and send it as `previous_response_id` on the next turn.
+- Use an application-level `conversation_id` for stable per-conversation safety attribution; do not use it as a secret.
+
+Minimal iOS request shape:
+
+```json
+{
+  "provider": "openai",
+  "model": "gpt-5.4-mini",
+  "message": "What changed today?",
+  "reasoning": {
+    "effort": "medium",
+    "summary": "auto"
+  },
+  "tools": {
+    "web_search": {
+      "enabled": true,
+      "search_context_size": "medium",
+      "user_location": { "type": "approximate" }
+    }
+  },
+  "stream": false
+}
+```
+
 ## Minimal JavaScript example
 
 ```js
@@ -231,7 +344,9 @@ async function sendChat({
   input,
   conversationId,
   previousResponseId,
-  imageGeneration
+  imageGeneration,
+  reasoning,
+  tools
 }) {
   const response = await fetch(`${baseUrl}/chat`, {
     method: 'POST',
@@ -246,6 +361,8 @@ async function sendChat({
       conversation_id: conversationId,
       previous_response_id: previousResponseId,
       image_generation: imageGeneration,
+      reasoning,
+      tools,
       stream: false
     })
   });

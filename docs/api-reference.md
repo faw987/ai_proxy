@@ -20,6 +20,83 @@ Response:
 }
 ```
 
+## Provider and model discovery
+
+### `GET /providers`
+
+Returns the providers currently configured in the gateway:
+
+```json
+{
+  "providers": [
+    {
+      "id": "openai",
+      "display_name": "OpenAI",
+      "default_model": "gpt-5.6-luna",
+      "models_url": "/providers/openai/models"
+    },
+    {
+      "id": "anthropic",
+      "display_name": "Anthropic",
+      "default_model": "claude-sonnet-5",
+      "models_url": "/providers/anthropic/models"
+    },
+    {
+      "id": "gemini",
+      "display_name": "Google Gemini",
+      "default_model": "gemini-2.5-flash",
+      "models_url": "/providers/gemini/models"
+    }
+  ]
+}
+```
+
+### `GET /providers/:provider/models`
+
+Returns the active, gateway-allowed models for a provider. The response includes model IDs, lifecycle status, limits, supported upstream endpoints, capabilities, and—when applicable—model-specific reasoning options. Environment allowlists can reduce this list but cannot add models outside `model-registry.js`.
+
+Clients should use model `id` values exactly as returned. A model picker should use this endpoint rather than hardcoding provider model IDs.
+
+Discovery describes the gateway registry and allowlist; it does not verify that the corresponding provider API key is configured. A listed provider can still return `500` from `POST /chat` if its server-side credential is missing.
+
+Example response shape:
+
+```json
+{
+  "provider": "openai",
+  "display_name": "OpenAI",
+  "default_model": "gpt-5.6-luna",
+  "models": [
+    {
+      "id": "gpt-5.4-mini",
+      "display_name": "GPT-5.4 mini",
+      "status": "active",
+      "snapshot": "gpt-5.4-mini-2026-03-17",
+      "capabilities": {
+        "text_input": true,
+        "image_input": true,
+        "image_generation": true,
+        "web_search": true,
+        "streaming": true,
+        "conversation_continuation": true
+      },
+      "reasoning": {
+        "efforts": ["none", "low", "medium", "high", "xhigh"],
+        "summaries": ["auto"]
+      }
+    }
+  ]
+}
+```
+
+The registry currently includes:
+
+- OpenAI: `gpt-6-luna`, `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, and `gpt-5.4-mini`
+- Anthropic: `claude-fable-5`, `claude-opus-5`, `claude-sonnet-5`, and retained `claude-haiku-4-5-20251001`
+- Gemini: the existing `gemini-2.5-flash` integration
+
+Unknown providers return `404`.
+
 ## Chat
 
 ### `POST /chat`
@@ -87,8 +164,10 @@ Request fields:
 - `message` and `input`: mutually exclusive
 - `conversation_id`: optional string; currently used only to derive OpenAI `safety_identifier`
 - `previous_response_id`: optional string; currently used only for OpenAI follow-up turns
-- `stream`: optional boolean; currently supported only for OpenAI
+- `stream`: optional boolean; currently supported only for OpenAI models in the registry
 - `image_generation`: optional object; currently supported only for OpenAI
+- `reasoning`: optional OpenAI reasoning configuration; validated against the selected model
+- `tools`: optional object or OpenAI-style array; currently supports only OpenAI `web_search`
 
 Input rules:
 
@@ -100,6 +179,7 @@ Input rules:
 - Image content must include exactly one of `image_url` or `file_id`.
 - `detail` for image inputs may be `auto`, `low`, `high`, or `original`.
 - For Anthropic and Gemini, image parts are rejected and structured `input` must flatten to plain text.
+- `MAX_OUTPUT_TOKENS` is a server-side cap; it defaults to `600` and can be raised in the deployment environment for long or reasoning-heavy responses.
 
 `image_generation` fields:
 
@@ -114,9 +194,46 @@ Input rules:
 - `output_compression`: optional integer from `0` to `100`
 - `partial_images`: optional integer from `0` to `3`; useful only with streaming
 
+`reasoning` fields:
+
+- `effort`: model-dependent; for the current OpenAI registry models, use the values advertised by the selected model
+- `mode`: currently supported for GPT-6 Astra and the GPT-5.6 models as `standard` or `pro`
+- `summary`: currently supports `auto` for the registered OpenAI reasoning models
+
+`tools` web-search forms:
+
+```json
+{
+  "tools": {
+    "web_search": {
+      "enabled": true,
+      "search_context_size": "medium",
+      "user_location": { "type": "approximate" },
+      "include_sources": true
+    }
+  }
+}
+```
+
+The direct upstream-style array is also accepted:
+
+```json
+{
+  "tools": [
+    {
+      "type": "web_search",
+      "search_context_size": "medium",
+      "user_location": { "type": "approximate" }
+    }
+  ]
+}
+```
+
+The gateway currently whitelists web search and does not pass arbitrary tool definitions through. `search_context_size` may be `low`, `medium`, or `high`; domain filters accept up to 100 domains; and `return_token_budget` may be `default` or `unlimited`.
+
 Provider behavior:
 
-- `openai`: text, image input, image generation, native threading, and streaming
+- `openai`: text, image input, image generation, native threading, streaming, opt-in web search, and model-validated reasoning controls
 - `anthropic`: text-only under the current gateway contract
 - `gemini`: text-only under the current gateway contract
 
@@ -160,11 +277,16 @@ Response fields:
 - `response_id`: upstream response identifier when available
 - `previous_response_id`: present only for OpenAI thread continuation; otherwise `null`
 - `conversation_id`: echo of the request value when supplied
+- `citations`: present for web-search requests; normalized cited URL annotations
+- `sources`: present when `tools.web_search.include_sources` is `true`
+- `reasoning_summary`: present when a requested reasoning summary is returned by OpenAI
 
 Normalization rules:
 
 - OpenAI text: `output_text` with fallback to concatenated text from `output[].content[].text`
 - OpenAI images: collected from `output[]` items with `type: "image_generation_call"`
+- OpenAI web-search citations: collected from `url_citation` annotations
+- OpenAI web-search sources: included only when `tools.web_search.include_sources` is `true`
 - Anthropic: concatenated text from `content[].text`
 - Gemini: concatenated text from `candidates[].content.parts[].text`
 
@@ -191,6 +313,7 @@ Useful OpenAI events for clients:
 - `response.image_generation_call.partial_image` for partial image previews
 - `response.output_item.done` for final `image_generation_call` outputs
 - `response.created` or `response.completed` for the latest `response.id`
+- web-search citations in the final message item's `content[].annotations[]` as `type: "url_citation"`
 
 ## Errors
 
@@ -205,10 +328,20 @@ Error body:
 
 Common statuses:
 
-- `400`: invalid request payload, unsupported provider, disallowed model, unsupported streaming mode, or unsupported image usage on a non-OpenAI provider
+- `400`: invalid request payload, unsupported provider, disallowed model, unsupported streaming mode, unsupported image usage, unsupported reasoning configuration, or unsupported tool/provider combination
 - `413`: oversized request body
 - `500`: missing provider credential or other server-side failure
 - provider status passthrough: upstream provider returned an error and the gateway forwarded its status when possible
+
+## CORS
+
+When an `Origin` header is present, the gateway adds CORS headers to API and static responses.
+
+- `OPTIONS /chat`, `OPTIONS /providers`, and `OPTIONS /providers/:provider/models` return `204` for allowed origins.
+- Allowed methods are `GET, POST, OPTIONS`.
+- Allowed request headers include `content-type`.
+- `ALLOWED_ORIGINS` defaults to `*`; configure an explicit comma-separated allowlist in production.
+- A disallowed origin receives `403 Origin not allowed` for preflight requests.
 
 ## Examples
 
@@ -280,6 +413,31 @@ curl -X POST http://localhost:8080/chat \
     }
   }'
 ```
+
+### OpenAI web search
+
+```bash
+curl -X POST http://localhost:8080/chat \
+  -H "content-type: application/json" \
+  -d '{
+    "provider": "openai",
+    "model": "gpt-5.4-mini",
+    "message": "Who is performing tonight and tomorrow at the Blue Note in New York? Return each show as JSON with time and cost.",
+    "reasoning": {
+      "effort": "medium",
+      "summary": "auto"
+    },
+    "tools": {
+      "web_search": {
+        "enabled": true,
+        "search_context_size": "medium",
+        "user_location": { "type": "approximate" }
+      }
+    }
+  }'
+```
+
+Use a larger server-side `MAX_OUTPUT_TOKENS` value for multi-show, citation-heavy, or reasoning-heavy answers. The client cannot override that cap per request.
 
 ### OpenAI streaming
 

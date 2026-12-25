@@ -24,7 +24,10 @@
 
             <label class="field">
               <span>Model</span>
-              <input id="model" name="model" type="text" placeholder="gpt-5.4-mini">
+              <select id="model" name="model" disabled>
+                <option value="">Loading available models...</option>
+              </select>
+              <small id="model-discovery-status" class="field-note">Loading available models...</small>
             </label>
 
             <label class="field">
@@ -183,6 +186,43 @@
             </div>
           </section>
 
+          <section id="web-search-module" class="module" hidden>
+            <div class="module-head">
+              <div>
+                <h2>Web Search</h2>
+                <p class="helper">
+                  OpenAI only. Allow the model to search the web when the prompt needs current information.
+                </p>
+              </div>
+
+              <label class="checkbox">
+                <input id="enable_web_search" name="enable_web_search" type="checkbox">
+                <span>Enable web search</span>
+              </label>
+            </div>
+
+            <div class="row row-three">
+              <label class="field">
+                <span>Search Context</span>
+                <select id="web_search_context" name="web_search_context">
+                  <option value="low">low</option>
+                  <option value="medium" selected>medium</option>
+                  <option value="high">high</option>
+                </select>
+              </label>
+
+              <label class="checkbox">
+                <input id="web_search_location" name="web_search_location" type="checkbox" checked>
+                <span>Approximate location</span>
+              </label>
+
+              <label class="checkbox">
+                <input id="web_search_sources" name="web_search_sources" type="checkbox">
+                <span>Include full sources</span>
+              </label>
+            </div>
+          </section>
+
           <div class="row">
             <label class="field">
               <span>Conversation ID</span>
@@ -206,6 +246,11 @@
         <label class="field">
           <span>Response Text</span>
           <pre id="response" class="response"></pre>
+        </label>
+
+        <label class="field">
+          <span>Web Citations</span>
+          <div id="response-citations" class="citation-list"></div>
         </label>
 
         <label class="field">

@@ -18,9 +18,10 @@ Today the gateway is intentionally narrow:
 
 - application API is centered on `POST /chat`
 - non-streaming responses normalize to JSON with `response` plus optional `images`
+- OpenAI web-search requests may additionally return `citations`, optional `sources`, and `reasoning_summary`
 - streaming responses are OpenAI SSE passthrough
 - OpenAI is the only provider with multimodal image input in the current contract
-- the current OpenAI tool surface is specialized around `image_generation`
+- the current OpenAI tool surface supports `image_generation` plus opt-in `web_search`; arbitrary tool definitions are not forwarded
 
 Relevant local references:
 
@@ -233,7 +234,7 @@ This is strongest when you want real generated workbooks rather than just extrac
 {
   "kind": "spreadsheet_extraction",
   "provider": "openai",
-  "model": "gpt-5.4-nano",
+  "model": "gpt-5.4-mini",
   "inputs": [
     {
       "type": "text",
@@ -427,6 +428,8 @@ Before implementation, decide:
 ## External References
 
 - [OpenAI Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create)
+- [OpenAI web search](https://developers.openai.com/api/docs/guides/tools-web-search)
+- [OpenAI reasoning](https://developers.openai.com/api/docs/guides/reasoning)
 - [OpenAI Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs)
 - [OpenAI Code Interpreter](https://developers.openai.com/api/docs/guides/tools-code-interpreter)
 - [OpenAI container files](https://developers.openai.com/api/reference/resources/containers/subresources/files)
